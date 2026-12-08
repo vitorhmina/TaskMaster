@@ -12,8 +12,6 @@ module.exports = async (req, res, next) => {
         const bearerToken = bearer[1];
 
         const result = await authenticateUtil.certifyAccessToken(bearerToken);
-        req.body.loggedUserName = result.Name;
-
         req.user = result;
 
         return next();

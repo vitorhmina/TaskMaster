@@ -1,113 +1,121 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../data/client');
+const { canSeeProject, canManageProject } = require('../utils/access');
+const { toId, missing, fail } = require('../utils/http');
 
-// Method to retrieve all users associated with a task
+const projectOfTask = async taskId => {
+    const task = await prisma.tasks.findUnique({ where: { id: taskId } });
+    return task ? task.project_id : undefined;
+};
+
+// Method to retrieve all users assigned to a task
 exports.getTaskUsers = async (req, res) => {
-    const taskId = parseInt(req.params.id);
+    const taskId = toId(req.params.id);
+    if (!taskId) return res.status(400).json({ msg: 'Invalid task id' });
+
     try {
+        const projectId = await projectOfTask(taskId);
+        if (projectId === undefined) return res.status(404).json({ msg: 'Task not found' });
+        if (!await canSeeProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not assigned to this project' });
+        }
+
         const userTasks = await prisma.user_tasks.findMany({
             where: {
                 task_id: taskId,
             },
             include: {
-                users: {
-                    select: {
-                        name: true,
-                        user_tasks: {
-                            select: {
-                                id: true,
-                                date: true,
-                                location: true,
-                                completion_rate: true,
-                                time_spent: true,
-                            }
-                        }
-                    }
-                }
+                users: { select: { name: true } }
             },
+            orderBy: { id: 'asc' },
         });
 
-        // Extract user_projects and include the associated user's name
-        const userTaskList = userTasks.flatMap((userTask) => {
-            const { users } = userTask;
-
-            return users.user_tasks.map((up) => ({
-                id: up.id,
-                date: up.date,
-                location: up.location,
-                completion_rate: up.completion_rate,
-                time_spent: up.time_spent,
-                name: users.name
-            }));
-        });
-
-        res.status(200).json(userTaskList);
+        // One entry per assignment to this task, not every task of each user
+        res.status(200).json(userTasks.map(userTask => ({
+            id: userTask.id,
+            date: userTask.date,
+            location: userTask.location,
+            completion_rate: userTask.completion_rate,
+            time_spent: userTask.time_spent,
+            name: userTask.users ? userTask.users.name : null
+        })));
     } catch (error) {
-        res.status(404).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-// Method to retrieve all tasks associated with a user
+// Method to retrieve all tasks the logged-in user is assigned to
 exports.getUserTasks = async (req, res) => {
-    const userId = parseInt(req.user.id);
     try {
         const userTasks = await prisma.user_tasks.findMany({
             where: {
-                user_id: userId,
+                user_id: req.user.id,
             },
             include: {
                 tasks: true,
             },
         });
 
-        const tasks = userTasks.map((userTask) => userTask.tasks);
-        res.status(200).json(tasks);
+        res.status(200).json(userTasks.map((userTask) => userTask.tasks).filter(Boolean));
     } catch (error) {
-        res.status(404).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
 // Method to return a user_task assignment by its id
 exports.getById = async (req, res) => {
-    const id = parseInt(req.params.id);
+    const id = toId(req.params.id);
+    if (!id) return res.status(400).json({ msg: 'Invalid assignment id' });
+
     try {
-        const response = await prisma.user_tasks.findUnique({
+        const assignment = await prisma.user_tasks.findUnique({
             where: {
                 id: id,
             },
             include: {
-                users: true,
+                users: { select: { email: true } },
+                tasks: { select: { project_id: true } },
             },
         });
 
-        if (!response) {
+        if (!assignment) {
             return res.status(404).json({ msg: "User task not found" });
         }
+        if (!await canSeeProject(req.user, assignment.tasks ? assignment.tasks.project_id : null)) {
+            return res.status(403).json({ msg: 'You are not assigned to this project' });
+        }
 
-        const result = {
-            id: response.id,
-            date: response.date,
-            location: response.location,
-            completion_rate: response.completion_rate,
-            time_spent: response.time_spent,
-            user_id: response.user_id,
-            task_id: response.task_id,
-            email: response.users.email,
-        };
-
-        res.status(200).json(result);
+        res.status(200).json({
+            id: assignment.id,
+            date: assignment.date,
+            location: assignment.location,
+            completion_rate: assignment.completion_rate,
+            time_spent: assignment.time_spent,
+            user_id: assignment.user_id,
+            task_id: assignment.task_id,
+            email: assignment.users ? assignment.users.email : null,
+        });
     } catch (error) {
-        res.status(404).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-
-// Method to assign a user to a task
+// Method to assign a user to a task. Only the project's managers can, and only
+// people on the project can be assigned. Before, anyone could assign anyone.
 exports.create = async (req, res) => {
-    const { email, taskId } = req.body;
+    const { email, date } = req.body;
+    // The app sends task_id, but this used to read only taskId
+    const taskId = toId(req.body.task_id ?? req.body.taskId);
+    if (!taskId || missing(req.body, ['email']).length) {
+        return res.status(400).json({ msg: 'Email and task are required' });
+    }
 
     try {
-        // Find the user by email to retrieve their ID
+        const projectId = await projectOfTask(taskId);
+        if (projectId === undefined) return res.status(404).json({ msg: 'Task not found' });
+        if (!await canManageProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not a manager of this project' });
+        }
+
         const user = await prisma.users.findUnique({
             where: {
                 email: email,
@@ -115,91 +123,106 @@ exports.create = async (req, res) => {
         });
 
         if (!user) {
-            return res.status(404).json({ message: 'User not found with the provided email' });
+            return res.status(404).json({ msg: 'User not found with the provided email' });
         }
 
-        const userId = user.id;
+        const onProject = await prisma.user_projects.findFirst({
+            where: { user_id: user.id, project_id: projectId },
+        });
+        if (!onProject) {
+            return res.status(400).json({ msg: 'That user is not assigned to the project' });
+        }
 
-        // Check if the user is already assigned to the task
         const existingAssignment = await prisma.user_tasks.findFirst({
             where: {
-                user_id: userId,
+                user_id: user.id,
                 task_id: taskId,
             },
         });
 
         if (existingAssignment) {
-            return res.status(400).json({ message: 'User is already assigned to this task' });
+            return res.status(409).json({ msg: 'User is already assigned to this task' });
         }
 
-        // Create a new user_task entry to assign the user to the task
         const newUserTask = await prisma.user_tasks.create({
             data: {
-                user_id: userId,
+                user_id: user.id,
                 task_id: taskId,
+                date: date ? new Date(date) : null,
             },
         });
 
         res.status(201).json(newUserTask);
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-// Method to update a user's role in a task assignment
+// Method to update a task assignment (date, location, progress, time spent).
+// The assigned user or a manager of the project can do it. This used to update
+// the user_projects row with the same id instead of the user_tasks one.
 exports.update = async (req, res) => {
-    const assignmentId = parseInt(req.params.id);
+    const assignmentId = toId(req.params.id);
+    if (!assignmentId) return res.status(400).json({ msg: 'Invalid assignment id' });
     const { date, location, completion_rate, time_spent } = req.body;
 
     try {
-        // Check if the assignment exists
         const existingAssignment = await prisma.user_tasks.findUnique({
             where: {
                 id: assignmentId,
             },
+            include: { tasks: { select: { project_id: true } } },
         });
 
         if (!existingAssignment) {
             return res.status(404).json({ msg: 'Assignment not found' });
         }
+        const projectId = existingAssignment.tasks ? existingAssignment.tasks.project_id : null;
+        if (existingAssignment.user_id !== req.user.id && !await canManageProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not assigned to this task' });
+        }
 
-        // Update the role of the assignment
-        const updatedAssignment = await prisma.user_projects.update({
+        const updatedAssignment = await prisma.user_tasks.update({
             where: {
                 id: assignmentId,
             },
             data: {
-                date: date || existingAssignment.date,
+                date: date ? new Date(date) : existingAssignment.date,
                 location: location || existingAssignment.location,
-                completion_rate: completion_rate || existingAssignment.completion_rate,
-                time_spent: time_spent || existingAssignment.time_spent,
+                completion_rate: completion_rate ?? existingAssignment.completion_rate,
+                time_spent: time_spent ?? existingAssignment.time_spent,
             },
         });
 
         res.status(200).json(updatedAssignment);
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-// Method to unassign a user from a task
+// Method to unassign a user from a task. Like update, this used to delete
+// from user_projects, removing someone from a project instead.
 exports.delete = async (req, res) => {
-    const assignmentId = parseInt(req.params.id);
+    const assignmentId = toId(req.params.id);
+    if (!assignmentId) return res.status(400).json({ msg: 'Invalid assignment id' });
 
     try {
-        // Check if the assignment exists
         const existingAssignment = await prisma.user_tasks.findUnique({
             where: {
                 id: assignmentId,
             },
+            include: { tasks: { select: { project_id: true } } },
         });
 
         if (!existingAssignment) {
-            return res.status(400).json({ msg: 'Assignment not found' });
+            return res.status(404).json({ msg: 'Assignment not found' });
+        }
+        const projectId = existingAssignment.tasks ? existingAssignment.tasks.project_id : null;
+        if (!await canManageProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not a manager of this project' });
         }
 
-        // Delete the assignment entry to disassociate the user from the task
-        await prisma.user_projects.delete({
+        await prisma.user_tasks.delete({
             where: {
                 id: assignmentId,
             },
@@ -207,6 +230,6 @@ exports.delete = async (req, res) => {
 
         res.status(200).json({ msg: 'User unassigned from task successfully' });
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };

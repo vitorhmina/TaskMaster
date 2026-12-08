@@ -1,13 +1,16 @@
-const bcrypt = require('bcryptjs/dist/bcrypt');
+const bcrypt = require('bcryptjs');
 const authenticateUtil = require('../utils/authenticate.js');
-
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../data/client');
+const { USER } = require('../utils/access');
+const { missing, fail } = require('../utils/http');
 
 exports.signin = async (req, res) => {
-    try {
-        const { email, password } = req.body;
+    const { email, password } = req.body;
+    if (missing(req.body, ['email', 'password']).length) {
+        return res.status(400).json({ msg: 'Email and password are required' });
+    }
 
+    try {
         const user = await prisma.users.findUnique({
             where: {
                 email: email,
@@ -21,54 +24,58 @@ exports.signin = async (req, res) => {
             }
         });
 
-        if (user) {
-            var passwordIsValid = bcrypt.compareSync(password, user.password);
+        if (user && bcrypt.compareSync(password, user.password)) {
+            const accessToken = authenticateUtil.generateAccessToken({
+                id: user.id,
+                name: user.name,
+                user_type_id: user.user_type_id
+            });
 
-            if (passwordIsValid) {
-                const accessToken = authenticateUtil.generateAccessToken({
-                    id: user.id,
-                    name: user.name,
-                    user_type_id: user.user_type_id
-                });
-
-                res.status(200).json({
-                    name: user.name,
-                    token: accessToken,
-                    user_id: user.id,
-                    user_type: user.user_types.user_type
-                });
-                return;
-            }
+            return res.status(200).json({
+                name: user.name,
+                token: accessToken,
+                user_id: user.id,
+                user_type: user.user_types.user_type
+            });
         }
 
         res.status(401).json({ msg: "Invalid login credentials" });
-
     } catch (error) {
-        res.status(500).json({ msg: error.message });
-    } finally {
-        await prisma.$disconnect();
+        fail(res, error);
     }
 };
 
-
-
 exports.signup = async (req, res) => {
-    try {
-        const { name, email, password } = req.body;
+    const { name, email, password } = req.body;
+    if (missing(req.body, ['name', 'email', 'password']).length) {
+        return res.status(400).json({ msg: 'Name, email and password are required' });
+    }
+    // Same minimum as the app
+    if (String(password).length < 6) {
+        return res.status(400).json({ msg: 'The password needs at least 6 characters' });
+    }
 
+    try {
         const newUser = await prisma.users.create({
             data: {
                 email: email,
                 name: name,
                 password: bcrypt.hashSync(password, 8),
-                user_type_id: 3
+                user_type_id: USER
             },
         });
 
-        const accessToken = authenticateUtil.generateAccessToken({ id: newUser.id, name: newUser.name });
+        // The token needs the user type too, or every role check fails for new users
+        const accessToken = authenticateUtil.generateAccessToken({
+            id: newUser.id,
+            name: newUser.name,
+            user_type_id: USER
+        });
         res.status(200).json({ name: newUser.name, token: accessToken });
-
     } catch (error) {
-        res.status(401).json({ msg: error.message })
+        if (error.code === 'P2002') {
+            return res.status(409).json({ msg: 'That email is already registered' });
+        }
+        fail(res, error);
     }
-}
+};

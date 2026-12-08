@@ -1,72 +1,89 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../data/client');
+const { canSeeProject, canManageProject } = require('../utils/access');
+const { toId, missing, fail } = require('../utils/http');
 
 // Method to retrieve all tasks associated with a project
 exports.getTasksByProjectId = async (req, res) => {
-    const projectId = parseInt(req.params.id);
+    const projectId = toId(req.params.id);
+    if (!projectId) return res.status(400).json({ msg: 'Invalid project id' });
 
     try {
+        if (!await canSeeProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not assigned to this project' });
+        }
         const tasks = await prisma.tasks.findMany({
             where: {
                 project_id: projectId,
             },
+            orderBy: { id: 'asc' },
         });
 
         res.status(200).json(tasks);
     } catch (error) {
-        res.status(404).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
 // Return task by id
 exports.getById = async (req, res) => {
-    // Get task id requested
-    const id = parseInt(req.params.id);
+    const id = toId(req.params.id);
+    if (!id) return res.status(400).json({ msg: 'Invalid task id' });
+
     try {
-        // Find task by id
-        const response = await prisma.tasks.findUnique({
+        const task = await prisma.tasks.findUnique({
             where: {
                 id: id,
             },
         })
-        // Return task
-        res.status(200).json(response)
+        if (!task) return res.status(404).json({ msg: 'Task not found' });
+        if (!await canSeeProject(req.user, task.project_id)) {
+            return res.status(403).json({ msg: 'You are not assigned to this project' });
+        }
+        res.status(200).json(task)
     } catch (error) {
-        res.status(404).json({ msg: error.message })
+        fail(res, error);
     }
 }
 
 exports.create = async (req, res) => {
-    try {
-        // Extract task data from request body
-        const { name, description, start_date, planned_end_date, status, project_id } = req.body;
+    const { name, description, start_date, planned_end_date, status } = req.body;
+    // The app sends project_id; older Postman requests used projectId
+    const projectId = toId(req.body.project_id ?? req.body.projectId);
+    if (!projectId || missing(req.body, ['name', 'start_date', 'planned_end_date']).length) {
+        return res.status(400).json({ msg: 'Name, start date, planned end date and project are required' });
+    }
 
-        // Create the task using Prisma
+    try {
+        if (!await canManageProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not a manager of this project' });
+        }
+
         const createdTask = await prisma.tasks.create({
             data: {
                 name,
                 description,
-                start_date,
-                planned_end_date,
+                start_date: new Date(start_date),
+                planned_end_date: new Date(planned_end_date),
                 status,
-                project_id
+                project_id: projectId
             },
         });
 
-        // Send success response
         res.status(201).json({ message: 'Task created successfully', task: createdTask });
     } catch (error) {
-        res.status(400).json({ msg: error.message })
+        fail(res, error);
     }
 };
 
-// Method to update a task
+// Method to update a task. The permission check is on the task's own project:
+// it used to be on a project id sent by the client, so a manager of one project
+// could edit any task. A task also can't be moved to another project here.
 exports.update = async (req, res) => {
-    const taskId = parseInt(req.params.id);
-    const { name, description, start_date, planned_end_date, actual_end_date, status, project_id } = req.body;
+    const taskId = toId(req.params.id);
+    if (!taskId) return res.status(400).json({ msg: 'Invalid task id' });
+    const { name, description, start_date, planned_end_date, actual_end_date, status } = req.body;
 
     try {
-        // Check if the task exists
         const existingTask = await prisma.tasks.findUnique({
             where: {
                 id: taskId,
@@ -76,8 +93,10 @@ exports.update = async (req, res) => {
         if (!existingTask) {
             return res.status(404).json({ msg: 'Task not found' });
         }
+        if (!await canManageProject(req.user, existingTask.project_id)) {
+            return res.status(403).json({ msg: 'You are not a manager of this project' });
+        }
 
-        // Update the task
         const updatedTask = await prisma.tasks.update({
             where: {
                 id: taskId,
@@ -85,28 +104,25 @@ exports.update = async (req, res) => {
             data: {
                 name: name || existingTask.name,
                 description: description || existingTask.description,
-                start_date: start_date || existingTask.start_date,
-                planned_end_date: planned_end_date || existingTask.planned_end_date,
-                actual_end_date: actual_end_date || existingTask.actual_end_date,
+                start_date: start_date ? new Date(start_date) : existingTask.start_date,
+                planned_end_date: planned_end_date ? new Date(planned_end_date) : existingTask.planned_end_date,
+                actual_end_date: actual_end_date ? new Date(actual_end_date) : existingTask.actual_end_date,
                 status: status || existingTask.status,
-                project_id: project_id || existingTask.project_id,
             },
         });
 
-        // Send success response
         res.status(200).json(updatedTask)
     } catch (error) {
-        // Handle errors
-        res.status(400).json({ msg: error.message })
+        fail(res, error);
     }
 };
 
-// Method to delete a task by ID
+// Method to delete a task by ID, with its assignments and observations
 exports.delete = async (req, res) => {
-    try {
-        const taskId = parseInt(req.params.id);
+    const taskId = toId(req.params.id);
+    if (!taskId) return res.status(400).json({ msg: 'Invalid task id' });
 
-        // Check if the task exists
+    try {
         const existingTask = await prisma.tasks.findUnique({
             where: {
                 id: taskId,
@@ -116,17 +132,18 @@ exports.delete = async (req, res) => {
         if (!existingTask) {
             return res.status(404).json({ msg: 'Task not found' });
         }
+        if (!await canManageProject(req.user, existingTask.project_id)) {
+            return res.status(403).json({ msg: 'You are not a manager of this project' });
+        }
 
-        // Delete the task
-        await prisma.tasks.delete({
-            where: {
-                id: taskId,
-            },
-        });
+        await prisma.$transaction([
+            prisma.observations.deleteMany({ where: { task_id: taskId } }),
+            prisma.user_tasks.deleteMany({ where: { task_id: taskId } }),
+            prisma.tasks.delete({ where: { id: taskId } }),
+        ]);
 
-        // Send success response
         res.status(200).json({ msg: 'Task deleted successfully' });
     } catch (error) {
-        res.status(400).json({ msg: error.message })
+        fail(res, error);
     }
 };

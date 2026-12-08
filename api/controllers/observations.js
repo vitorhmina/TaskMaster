@@ -1,74 +1,84 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../data/client');
+const { isAdmin, canSeeProject, canManageProject, isAssignedToTask } = require('../utils/access');
+const { toId, missing, fail } = require('../utils/http');
+
+const projectOfTask = async taskId => {
+    const task = await prisma.tasks.findUnique({ where: { id: taskId } });
+    return task ? task.project_id : undefined;
+};
 
 // Method to retrieve all observations associated with a task
 exports.getTaskObservations = async (req, res) => {
-    const taskId = parseInt(req.params.id);
+    const taskId = toId(req.params.id);
+    if (!taskId) return res.status(400).json({ msg: 'Invalid task id' });
+
     try {
+        const projectId = await projectOfTask(taskId);
+        if (projectId === undefined) return res.status(404).json({ msg: 'Task not found' });
+        if (!await canSeeProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not assigned to this project' });
+        }
+
         const observations = await prisma.observations.findMany({
             where: {
                 task_id: taskId,
             },
-            
+            orderBy: { id: 'asc' },
         });
         res.status(200).json(observations);
     } catch (error) {
-        res.status(404).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
 // Method to get an observation by its id
 exports.getById = async (req, res) => {
-    const observationId = parseInt(req.params.id);
+    const observationId = toId(req.params.id);
+    if (!observationId) return res.status(400).json({ msg: 'Invalid observation id' });
+
     try {
         const observation = await prisma.observations.findUnique({
             where: {
                 id: observationId,
             },
+            include: { tasks: { select: { project_id: true } } },
         });
 
         if (!observation) {
             return res.status(404).json({ msg: 'Observation not found' });
         }
+        const { tasks, ...rest } = observation;
+        if (!await canSeeProject(req.user, tasks ? tasks.project_id : null)) {
+            return res.status(403).json({ msg: 'You are not assigned to this project' });
+        }
 
-        res.status(200).json(observation);
+        res.status(200).json(rest);
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-// Method to create a observation
+// Method to create an observation on a task, by someone assigned to it or a
+// manager of its project. The author is the logged-in user: it used to come
+// from the request, so anyone could post as someone else.
 exports.create = async (req, res) => {
-    const { taskId, userId, comments, photo } = req.body;
+    const { comments, photo } = req.body;
+    const taskId = toId(req.body.taskId ?? req.body.task_id);
+    if (!taskId || missing(req.body, ['comments']).length) {
+        return res.status(400).json({ msg: 'Comments and task are required' });
+    }
 
     try {
-        // Check if the task exists
-        const existingTask = await prisma.tasks.findUnique({
-            where: {
-                id: taskId,
-            },
-        });
-
-        if (!existingTask) {
-            return res.status(404).json({ msg: 'Task not found' });
+        const projectId = await projectOfTask(taskId);
+        if (projectId === undefined) return res.status(404).json({ msg: 'Task not found' });
+        if (!await isAssignedToTask(req.user.id, taskId) && !await canManageProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'You are not assigned to this task' });
         }
 
-        // Check if the user exists
-        const existingUser = await prisma.users.findUnique({
-            where: {
-                id: userId,
-            },
-        });
-
-        if (!existingUser) {
-            return res.status(404).json({ msg: 'User not found' });
-        }
-
-        // Create the new observation
         const newObservation = await prisma.observations.create({
             data: {
                 task_id: taskId,
-                user_id: userId,
+                user_id: req.user.id,
                 comments: comments,
                 photo: photo,
             },
@@ -76,17 +86,17 @@ exports.create = async (req, res) => {
 
         res.status(201).json(newObservation);
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-// Method to update a observation
+// Method to update an observation, by its author
 exports.update = async (req, res) => {
-    const observationId = parseInt(req.params.id);
+    const observationId = toId(req.params.id);
+    if (!observationId) return res.status(400).json({ msg: 'Invalid observation id' });
     const { comments, photo } = req.body;
 
     try {
-        // Check if the observation exists
         const existingObservation = await prisma.observations.findUnique({
             where: {
                 id: observationId,
@@ -96,8 +106,10 @@ exports.update = async (req, res) => {
         if (!existingObservation) {
             return res.status(404).json({ msg: 'Observation not found' });
         }
+        if (existingObservation.user_id !== req.user.id && !isAdmin(req.user)) {
+            return res.status(403).json({ msg: 'Only the author can edit an observation' });
+        }
 
-        // Update the observation
         const updatedObservation = await prisma.observations.update({
             where: {
                 id: observationId,
@@ -110,27 +122,31 @@ exports.update = async (req, res) => {
 
         res.status(200).json(updatedObservation);
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };
 
-// Method to delete an observation
+// Method to delete an observation, by its author or a manager of the project
 exports.delete = async (req, res) => {
-    const observationId = parseInt(req.params.id);
+    const observationId = toId(req.params.id);
+    if (!observationId) return res.status(400).json({ msg: 'Invalid observation id' });
 
     try {
-        // Check if the observation exists
         const existingObservation = await prisma.observations.findUnique({
             where: {
                 id: observationId,
             },
+            include: { tasks: { select: { project_id: true } } },
         });
 
         if (!existingObservation) {
-            return res.status(400).json({ msg: 'Assignment not found' });
+            return res.status(404).json({ msg: 'Observation not found' });
+        }
+        const projectId = existingObservation.tasks ? existingObservation.tasks.project_id : null;
+        if (existingObservation.user_id !== req.user.id && !await canManageProject(req.user, projectId)) {
+            return res.status(403).json({ msg: 'Only the author or a manager can delete an observation' });
         }
 
-        // Delete the observation
         await prisma.observations.delete({
             where: {
                 id: observationId,
@@ -139,6 +155,6 @@ exports.delete = async (req, res) => {
 
         res.status(200).json({ msg: 'Observation deleted successfully' });
     } catch (error) {
-        res.status(400).json({ msg: error.message });
+        fail(res, error);
     }
 };
