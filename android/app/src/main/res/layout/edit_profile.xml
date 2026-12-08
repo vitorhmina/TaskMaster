@@ -55,7 +55,6 @@
         android:layout_marginTop="10dp"
         android:background="@drawable/round"
         android:src="@drawable/user_01"
-        app:layout_constraintBottom_toTopOf="@+id/formContainer"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintHorizontal_bias="0.498"
         app:layout_constraintStart_toStartOf="parent"

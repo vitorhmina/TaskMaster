@@ -15,6 +15,11 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // The API the app talks to. To use one running on this computer from the emulator,
+        // build with -PapiUrl=http://10.0.2.2:8080/api/ (10.0.2.2 is the host as seen from the emulator).
+        val apiUrl = project.findProperty("apiUrl") as String? ?: "https://task-master-api-delta.vercel.app/api/"
+        buildConfigField("String", "API_URL", "\"$apiUrl\"")
     }
 
     buildTypes {
@@ -32,6 +37,9 @@ android {
     }
     kotlinOptions {
         jvmTarget = "1.8"
+    }
+    buildFeatures {
+        buildConfig = true
     }
 }
 

@@ -38,7 +38,6 @@
         android:layout_marginTop="10dp"
         android:background="@drawable/round"
         android:src="@drawable/user_01"
-        app:layout_constraintBottom_toTopOf="@+id/formContainer"
         app:layout_constraintTop_toBottomOf="@+id/title"
         app:layout_constraintVertical_bias="0.0" />
 

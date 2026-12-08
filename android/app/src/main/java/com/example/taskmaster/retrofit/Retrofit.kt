@@ -1,5 +1,6 @@
 package com.example.taskmaster.retrofit
 
+import com.example.taskmaster.BuildConfig
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import android.content.Context
@@ -8,7 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 
 object RetrofitClient {
-    private const val BASE_URL = "https://task-master-api-delta.vercel.app/api/"
+    private const val BASE_URL = BuildConfig.API_URL
 
     private val retrofit: Retrofit by lazy {
         Retrofit.Builder()

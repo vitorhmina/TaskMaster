@@ -49,7 +49,7 @@ exports.getById = async (req, res) => {
 
 // Method to create a project
 exports.create = async (req, res) => {
-    const { name, description, start_date, planned_end_date } = req.body;
+    const { name, description, start_date, planned_end_date, status } = req.body;
     if (missing(req.body, ['name', 'description', 'start_date', 'planned_end_date']).length) {
         return res.status(400).json({ msg: 'Name, description, start date and planned end date are required' });
     }
@@ -61,7 +61,8 @@ exports.create = async (req, res) => {
                 description: description,
                 start_date: new Date(start_date),
                 planned_end_date: new Date(planned_end_date),
-                status: "Active"
+                // The app lets you pick the status; it used to be replaced with "Active", which the app doesn't show
+                status: status || "Not Started"
             },
         })
         res.status(201).json(project)
